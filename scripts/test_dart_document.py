@@ -741,15 +741,10 @@ class DartDocumentDebugger:
             if re.fullmatch(r"[\d,\.%]+", holder_name):
                 continue
 
-            base_shares = self._to_int(before_shares_raw)
-            base_pct = self._to_pct_decimal(before_pct_raw)
             after_shares = self._to_int(after_shares_raw)
             after_pct = self._to_pct_decimal(after_pct_raw)
 
-            final_base_shares = after_shares if after_shares is not None else base_shares
-            final_base_pct = after_pct if after_pct is not None else base_pct
-
-            if final_base_shares is None and final_base_pct is None:
+            if after_pct is None:
                 continue
 
             stock_type = self._normalize_cell(stock_type)
@@ -759,8 +754,8 @@ class DartDocumentDebugger:
                     "holder_key": normalize_holder_key(holder_name),
                     "holder_name": holder_name,
                     "holder_role": stock_type or "보통주",
-                    "base_pct": quant4(final_base_pct) or Decimal("0"),
-                    "base_shares": final_base_shares,
+                    "base_pct": quant4(after_pct),
+                    "base_shares": after_shares,
                     "source_rcept_no": rcept_no,
                     "source_date": source_date,
                 }

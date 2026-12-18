@@ -899,8 +899,6 @@ class DARTClient:
 
         name_idx = find_idx("HOLDER_NAME", "이름", "주주명", "성명")
         stock_type_idx = find_idx("STOCK_TYPE", "주식종류", "주식의종류")
-        before_shares_idx = find_idx("BEFORE_SHARES", "상장전주식", "공모전주식")
-        before_pct_idx = find_idx("BEFORE_PCT", "상장전PCT", "상장전지분율", "공모전지분율")
         after_shares_idx = find_idx("AFTER_SHARES", "상장후주식", "상장후SHARES", "공모후주식")
         after_pct_idx = find_idx("AFTER_PCT", "상장후PCT", "상장후지분율", "공모후지분율")
 
@@ -932,13 +930,8 @@ class DARTClient:
             stock_type_value = row[stock_type_idx] if stock_type_idx is not None and stock_type_idx < len(row) else ""
             stock_type_value = self._normalize_cell(stock_type_value)
 
-            before_shares_raw = row[before_shares_idx] if before_shares_idx is not None and before_shares_idx < len(row) else ""
-            before_pct_raw = row[before_pct_idx] if before_pct_idx is not None and before_pct_idx < len(row) else ""
-            after_shares_raw = row[after_shares_idx] if after_shares_idx is not None and after_shares_idx < len(row) else ""
-            after_pct_raw = row[after_pct_idx] if after_pct_idx is not None and after_pct_idx < len(row) else ""
-
-            base_shares = self._to_int(before_shares_raw)
-            base_pct = self._to_decimal(before_pct_raw)
+            after_shares_raw = row[after_shares_idx]
+            after_pct_raw = row[after_pct_idx]
             after_shares = self._to_int(after_shares_raw)
             after_pct = self._to_decimal(after_pct_raw)
 
@@ -949,10 +942,10 @@ class DARTClient:
                     after_shares = maybe_shares
                     after_pct = maybe_pct
 
-            final_base_shares = after_shares if after_shares is not None else base_shares
-            final_base_pct = after_pct if after_pct is not None else base_pct
-
-            if final_base_shares is None and final_base_pct is None:
+            # 공모 후 미표기(-)와 명시적인 0%를 구분한다. 공모 전 수치는 합산하지 않는다.
+            if after_pct is None:
+                if after_shares:
+                    log(f"[DART][WARN] 공모 후 지분율 누락 / {rcept_no}", verbose=self.verbose)
                 continue
 
             holder_key = self._make_holder_key(holder_name)
@@ -966,8 +959,8 @@ class DARTClient:
                     "holder_key": holder_key,
                     "holder_name": holder_name,
                     "holder_role": holder_role,
-                    "base_pct": quant4(final_base_pct) if final_base_pct is not None else Decimal("0"),
-                    "base_shares": final_base_shares,
+                    "base_pct": quant4(after_pct),
+                    "base_shares": after_shares,
                     "source_rcept_no": rcept_no,
                     "source_date": source_date,
                 }

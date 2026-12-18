@@ -27,7 +27,6 @@ SEED_LOOKBACK_DAYS = int(os.getenv("SEED_LOOKBACK_DAYS", "365"))
 TRACKING_YEARS = int(os.getenv("TRACKING_YEARS", "3"))
 
 DISCLOSURE_DAYS = int(os.getenv("DISCLOSURE_DAYS", "7"))
-PRICE_DAYS = int(os.getenv("PRICE_DAYS", "1"))
 NEW_LISTING_LOOKBACK_DAYS = int(os.getenv("NEW_LISTING_LOOKBACK_DAYS", "7"))
 
 KST = ZoneInfo("Asia/Seoul")

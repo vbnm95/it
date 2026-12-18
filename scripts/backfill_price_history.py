@@ -218,6 +218,7 @@ def main() -> None:
         # -------------------------------------------------
         for write_attempt in range(1, 3):
             try:
+                updated = skipped = 0
                 with get_conn(autocommit=False) as conn:
                     for idx, company in enumerate(companies, start=1):
                         company_id = str(company["id"])
@@ -228,7 +229,7 @@ def main() -> None:
 
                         existing_snapshot_date = company.get("current_price_date")
                         if existing_snapshot_date is not None and existing_snapshot_date > latest_trade.date:
-                            stats["snapshot_skipped_newer_existing"] += 1
+                            skipped += 1
                             log(
                                 f"[SKIP][SNAPSHOT] {stock_code} {company['company_name']} / "
                                 f"existing={existing_snapshot_date} > backfill_latest={latest_trade.date}",
@@ -237,18 +238,19 @@ def main() -> None:
                             continue
 
                         def _job() -> bool:
-                            update_company_price_snapshot(
+                            return update_company_price_snapshot(
                                 conn,
                                 company_id=company_id,
                                 current_price=latest_trade.close,
                                 current_price_date=latest_trade.date,
                                 return_since_ipo=calc_return_since_ipo(company.get("offering_price"), latest_trade.close),
                             )
-                            return True
 
                         try:
-                            run_with_savepoint(conn, f"sp_backfill_snapshot_{idx}", _job)
-                            stats["snapshot_updated"] += 1
+                            if run_with_savepoint(conn, f"sp_backfill_snapshot_{idx}", _job):
+                                updated += 1
+                            else:
+                                skipped += 1
                         except Exception as exc:  # noqa: BLE001
                             stats["errors"].append(
                                 {
@@ -264,6 +266,8 @@ def main() -> None:
                             )
 
                     conn.commit()
+                stats["snapshot_updated"] = updated
+                stats["snapshot_skipped_newer_existing"] = skipped
                 break
             except Exception as exc:  # noqa: BLE001
                 if write_attempt >= 2:

@@ -2,25 +2,23 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Iterator
 
 from db import (
     archive_company,
-    fetch_active_companies,
     fetch_company_map,
     fetch_expired_companies,
+    last_listing_scan,
     replace_shareholder_ipo_base,
     update_company_price_snapshot,
     upsert_company,
     upsert_price_daily,
 )
 from krx_client import KRXBaseRow, KRXClient, KRXTradeRow
+from price_plan import Company, plan_prices
 from rules import is_excluded_security, is_seed_target
-from settings import TRACKING_YEARS
-from utils import business_days_back, calc_return_since_ipo, log
-
-
-TRACK_MARKETS = ("KOSPI", "KOSDAQ")
+from settings import NEW_LISTING_LOOKBACK_DAYS, SEED_LOOKBACK_DAYS, TRACKING_YEARS, TRACK_MARKETS
+from utils import KRXAPIError, calc_return_since_ipo, log
 
 
 def _safe_tracking_expires_at(listing_date: date) -> date:
@@ -39,8 +37,6 @@ def _company_payload_from_row(
     current_price = trade_row.close if trade_row else None
     current_price_date = trade_row.date if trade_row else None
     offering_price = dart_snapshot.get("offering_price")
-    return_since_ipo = calc_return_since_ipo(offering_price, current_price)
-
     return {
         "stock_code": row.stock_code,
         "company_name": row.company_name,
@@ -52,7 +48,6 @@ def _company_payload_from_row(
         "offering_price_source_rcept_no": dart_snapshot.get("offering_price_source_rcept_no"),
         "current_price": current_price,
         "current_price_date": current_price_date,
-        "return_since_ipo": return_since_ipo,
         "latest_disclosure_date": None,
         "key_shareholders_change_pct": Decimal("0"),
         "tracking_started_at": row.listing_date,
@@ -130,13 +125,6 @@ def _save_company_seed_bundle(
                 "close": trade_row.close,
                 "volume": trade_row.volume,
             },
-        )
-        update_company_price_snapshot(
-            conn,
-            company_id=company_id,
-            current_price=trade_row.close,
-            current_price_date=trade_row.date,
-            return_since_ipo=calc_return_since_ipo(payload["offering_price"], trade_row.close),
         )
 
     ipo_holders = dart_snapshot.get("ipo_holders") or []
@@ -243,7 +231,7 @@ def add_new_listings(
     krx: KRXClient,
     dart,
     bas_dd: date,
-    lookback_days: int,
+    lookback_days: int | None = None,
     verbose: bool = False,
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {
@@ -254,16 +242,24 @@ def add_new_listings(
         "skipped_excluded": 0,
         "skipped_no_ipo_filing": 0,
         "ipo_holders_saved_companies": 0,
-        "price_rows_saved": 0,
         "errors": [],
     }
 
-    company_map = fetch_company_map(conn)
-    lower_bound = bas_dd - timedelta(days=max(lookback_days, 1) - 1)
     base_rows = _fetch_base_rows(krx, bas_dd=bas_dd)
-    trade_maps = _fetch_trade_maps_by_date(krx, dates=[bas_dd])
-    today_trade_map = trade_maps.get(bas_dd, {})
+    for market in TRACK_MARKETS:
+        if not any(row.market_type == market for row in base_rows):
+            raise KRXAPIError(f"{bas_dd} {market} 종목 기본정보가 비어 있습니다.")
+
+    if lookback_days is None:
+        lookback_days = NEW_LISTING_LOOKBACK_DAYS
+        last_scan = last_listing_scan(conn, as_of=bas_dd)
+        if last_scan:
+            missed_days = min((bas_dd - last_scan).days, SEED_LOOKBACK_DAYS)
+            lookback_days = max(lookback_days, missed_days)
+    lower_bound = bas_dd - timedelta(days=max(lookback_days, 1) - 1)
+    stats["listing_from"] = lower_bound.isoformat()
     stats["base_rows_total"] = len(base_rows)
+    company_map = fetch_company_map(conn)
 
     for idx, row in enumerate(
         sorted(base_rows, key=lambda x: (x.listing_date, x.market_type, x.stock_code), reverse=True),
@@ -288,7 +284,8 @@ def add_new_listings(
                 conn,
                 row=row,
                 dart=dart,
-                trade_row=today_trade_map.get(row.stock_code),
+                # 신규 기업도 등록 직후 sync_prices에서 상장일부터 함께 수집한다.
+                trade_row=None,
                 verbose=verbose,
             )
 
@@ -300,8 +297,6 @@ def add_new_listings(
                 continue
 
             stats["new_companies"] += 1
-            if today_trade_map.get(row.stock_code):
-                stats["price_rows_saved"] += 1
             if result["ipo_holders_count"] > 0:
                 stats["ipo_holders_saved_companies"] += 1
 
@@ -321,42 +316,60 @@ def add_new_listings(
     return stats
 
 
+def _planned_trades(
+    krx: KRXClient, day: date, markets: dict[str, list[Company]],
+) -> Iterator[tuple[Company, KRXTradeRow | None]]:
+    for market, companies in markets.items():
+        rows = krx.fetch_daily_trade(market, bas_dd=day)
+        trades = {
+            row.stock_code: row for row in rows
+            if row.date == day and row.close is not None and row.close > 0
+        }
+        # 시장 전체가 거래량·시고저가 0인 응답은 보류한다. 개별 거래정지는 허용한다.
+        if trades and all(
+            row.volume == 0 and row.open == row.high == row.low == 0
+            for row in trades.values()
+        ):
+            trades.clear()
+        for company in companies:
+            yield company, trades.get(str(company["stock_code"]))
+
+
 def sync_prices(
     conn,
     *,
     krx: KRXClient,
     bas_dd: date,
-    price_days: int,
+    price_days: int | None = None,
     verbose: bool = False,
 ) -> dict[str, Any]:
+    plan = plan_prices(conn, bas_dd=bas_dd, price_days=price_days)
     stats: dict[str, Any] = {
-        "target_companies": 0,
-        "dates": [],
+        **plan.summary(),
         "price_rows_saved": 0,
+        "already_saved": 0,
+        "unavailable": [],
         "snapshot_updated": 0,
+        "snapshot_skipped_newer_existing": 0,
         "errors": [],
     }
 
-    companies = fetch_active_companies(conn, as_of=bas_dd)
-    stats["target_companies"] = len(companies)
-    dates = business_days_back(bas_dd, max(price_days, 1))
-    stats["dates"] = [d.isoformat() for d in dates]
-    trade_maps = _fetch_trade_maps_by_date(krx, dates=dates)
-
+    log(f"[PRICE] {stats['mode']} / {len(plan.targets)}거래일 / {stats['planned_rows']}건", verbose=verbose)
     latest_trade_by_company: dict[str, KRXTradeRow] = {}
 
-    for target_date in dates:
-        trade_map = trade_maps.get(target_date, {})
-        for idx, company in enumerate(companies, start=1):
+    for target_date, markets in plan.targets.items():
+        for idx, (company, trade_row) in enumerate(_planned_trades(krx, target_date, markets), start=1):
             stock_code = str(company["stock_code"])
-            trade_row = trade_map.get(stock_code)
-            if not trade_row:
+            if trade_row is None:
+                stats["unavailable"].append({"date": target_date.isoformat(), "stock_code": stock_code})
+                log(f"[SKIP][PRICE] {target_date} {stock_code} 유효한 시세 없음", verbose=verbose)
                 continue
 
             def _job() -> bool:
-                upsert_price_daily(
+                return upsert_price_daily(
                     conn,
                     company_id=str(company["id"]),
+                    overwrite=plan.force,
                     row={
                         "date": trade_row.date,
                         "open": trade_row.open,
@@ -366,14 +379,14 @@ def sync_prices(
                         "volume": trade_row.volume,
                     },
                 )
-                return True
 
             try:
-                _run_with_savepoint(conn, f"sp_price_{target_date.strftime('%Y%m%d')}_{idx}", _job)
+                if not _run_with_savepoint(conn, f"sp_price_{target_date:%Y%m%d}_{idx}", _job):
+                    stats["already_saved"] += 1
+                    continue
                 stats["price_rows_saved"] += 1
-                prev = latest_trade_by_company.get(str(company["id"]))
-                if prev is None or trade_row.date > prev.date:
-                    latest_trade_by_company[str(company["id"])] = trade_row
+                # 계획은 과거부터 순회하므로 마지막으로 저장한 시세가 가장 최신이다.
+                latest_trade_by_company[str(company["id"])] = trade_row
             except Exception as exc:  # noqa: BLE001
                 stats["errors"].append(
                     {
@@ -385,34 +398,28 @@ def sync_prices(
                     }
                 )
 
-    for idx, company in enumerate(companies, start=1):
+    for company in plan.companies:
         latest_trade = latest_trade_by_company.get(str(company["id"]))
         if not latest_trade:
             continue
 
-        def _job() -> bool:
-            update_company_price_snapshot(
-                conn,
-                company_id=str(company["id"]),
-                current_price=latest_trade.close,
-                current_price_date=latest_trade.date,
-                return_since_ipo=calc_return_since_ipo(company.get("offering_price"), latest_trade.close),
-            )
-            return True
-
-        try:
-            _run_with_savepoint(conn, f"sp_price_snapshot_{idx}", _job)
+        # 이력만 커밋하면 다음 자동 실행에서 누락을 감지할 수 없으므로 갱신 오류는 롤백한다.
+        updated = update_company_price_snapshot(
+            conn,
+            company_id=str(company["id"]),
+            current_price=latest_trade.close,
+            current_price_date=latest_trade.date,
+            return_since_ipo=calc_return_since_ipo(company.get("offering_price"), latest_trade.close),
+        )
+        if updated:
             stats["snapshot_updated"] += 1
-        except Exception as exc:  # noqa: BLE001
-            stats["errors"].append(
-                {
-                    "stock_code": str(company["stock_code"]),
-                    "company_name": company["company_name"],
-                    "stage": "price_snapshot",
-                    "error": str(exc),
-                }
+        else:
+            stats["snapshot_skipped_newer_existing"] += 1
+            log(
+                f"[SKIP][SNAPSHOT] {company['stock_code']} {company['company_name']} / "
+                f"기존 현재가가 {latest_trade.date} 시세보다 최신입니다.",
+                verbose=verbose,
             )
-            log(f"[ERROR][PRICE_SNAPSHOT] {company['stock_code']} {company['company_name']} / {exc}", verbose=True)
 
     return stats
 

@@ -23,6 +23,7 @@
 # misc
 .DS_Store
 *.pem
+/.db-backups/
 
 # debug
 npm-debug.log*
@@ -42,3 +43,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Python
+__pycache__/
+*.pyc
+
+# 내부 점검 보고서
+/reports/

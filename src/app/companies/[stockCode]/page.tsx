@@ -46,9 +46,7 @@ export default async function CompanyDetailPage({
     const offeringPriceMissing = company.offeringPrice === null;
     const returnMissing = company.returnSinceIpo === null;
 
-    const ipoBasePctSum = company.keyShareholders.reduce((sum, holder) => {
-        return sum + (holder.ipoBasePct ?? 0);
-    }, 0);
+    const ipoBasePctSum = company.keyShareholdersChangePct;
 
     return (
         <PageContainer>

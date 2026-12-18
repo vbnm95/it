@@ -74,12 +74,15 @@ function buildRestUrl(table: string, queryString: string): string {
     return url.toString();
 }
 
-export async function supabaseSelectMany<T>(
+async function selectRows(
     table: string,
     queryString: string,
-): Promise<T[]> {
+    count = false,
+): Promise<Response> {
+    const headers = new Headers(getHeaders());
+    if (count) headers.set("Prefer", "count=exact");
     const response = await fetch(buildRestUrl(table, queryString), {
-        headers: getHeaders(),
+        headers,
         cache: "no-store",
     });
 
@@ -90,13 +93,49 @@ export async function supabaseSelectMany<T>(
         );
     }
 
-    return (await response.json()) as T[];
+    return response;
+}
+
+// 서버가 요청한 limit보다 적게 반환할 수 있으므로 실제 범위와 전체 건수를 확인한다.
+export async function supabaseSelectAll<T>(
+    table: string,
+    params: URLSearchParams,
+): Promise<T[]> {
+    if (!params.has("order")) {
+        throw new Error(`[${table}] 전체 조회에는 정렬 기준이 필요합니다.`);
+    }
+    const query = new URLSearchParams(params);
+    query.set("limit", "1000");
+    const rows: T[] = [];
+    let total: number | undefined;
+    do {
+        query.set("offset", String(rows.length));
+        const response = await selectRows(table, query.toString(), true);
+        const range = response.headers.get("content-range");
+        const page: T[] = await response.json();
+        if (range === "*/0" && !page.length && !rows.length) return [];
+
+        const match = range?.match(/^(\d+)-(\d+)\/(\d+)$/);
+        if (
+            !match || !page.length ||
+            Number(match[1]) !== rows.length ||
+            Number(match[2]) + 1 !== rows.length + page.length ||
+            Number(match[2]) >= Number(match[3]) ||
+            (total !== undefined && total !== Number(match[3]))
+        ) {
+            throw new Error(`[${table}] 조회 범위가 일치하지 않습니다 (${range}).`);
+        }
+        total = Number(match[3]);
+        rows.push(...page);
+    } while (rows.length < total);
+    return rows;
 }
 
 export async function supabaseSelectSingle<T>(
     table: string,
     queryString: string,
 ): Promise<T | null> {
-    const rows = await supabaseSelectMany<T>(table, `${queryString}&limit=1`);
+    const response = await selectRows(table, `${queryString}&limit=1`);
+    const rows: T[] = await response.json();
     return rows[0] ?? null;
 }

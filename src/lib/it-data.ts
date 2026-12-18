@@ -8,7 +8,7 @@ import type {
     ShareholderIpoBaseRow,
 } from "@/types/company";
 import { normalizeStockCode } from "@/lib/utils";
-import { supabaseSelectMany, supabaseSelectSingle } from "@/lib/supabase";
+import { supabaseSelectAll, supabaseSelectSingle } from "@/lib/supabase";
 
 const COMPANY_COLUMNS = [
     "id",
@@ -25,10 +25,12 @@ const COMPANY_COLUMNS = [
     "is_active",
 ].join(",");
 
-type ShareholderIpoBaseListRow = Pick<
-    ShareholderIpoBaseRow,
-    "company_id" | "base_pct"
->;
+type OwnershipRow = Pick<ShareholderIpoBaseRow, "base_pct">;
+
+type CompanyWithOwnership = CompanyRow & {
+    shareholder_ipo_base: OwnershipRow[];
+    holder_stats: { count: number }[];
+};
 
 function coerceNumber(
     value: number | string | null | undefined,
@@ -84,74 +86,38 @@ function mapRowToCompany(row: CompanyRow): Company {
     };
 }
 
-async function safeSelectMany<T>(
-    table: string,
-    params: URLSearchParams,
-): Promise<T[]> {
-    try {
-        return await supabaseSelectMany<T>(table, params.toString());
-    } catch (error) {
-        console.error(`[${table}] 조회 실패`, error);
-        return [];
-    }
+function sumOwnership(rows: OwnershipRow[]): number | null {
+    if (!rows.length) return null;
+    const sum = rows.reduce((total, row) => total + (coerceNumber(row.base_pct) ?? 0), 0);
+    return Number(sum.toFixed(2));
 }
 
-function buildIpoOwnershipSumMap(
-    rows: ShareholderIpoBaseListRow[],
-): Map<string, number> {
-    const sumMap = new Map<string, number>();
-
-    for (const row of rows) {
-        const current = sumMap.get(row.company_id) ?? 0;
-        const basePct = coerceNumber(row.base_pct) ?? 0;
-        sumMap.set(row.company_id, current + basePct);
-    }
-
-    return sumMap;
+function getShareholders<T>(companyId: string, select: string): Promise<T[]> {
+    return supabaseSelectAll<T>("shareholder_ipo_base", new URLSearchParams({
+        select,
+        company_id: `eq.${companyId}`,
+        order: "base_pct.desc,holder_name.asc,id.asc",
+    }));
 }
 
 export async function getCompanies(): Promise<Company[]> {
     const params = new URLSearchParams({
-        select: COMPANY_COLUMNS,
+        select: `${COMPANY_COLUMNS},shareholder_ipo_base(base_pct),holder_stats:shareholder_ipo_base(count)`,
         is_active: "eq.true",
         order: "listing_date.desc,stock_code.asc",
     });
 
-    const rows = await supabaseSelectMany<CompanyRow>(
-        "companies",
-        params.toString(),
-    );
-
-    if (!rows.length) {
-        return [];
-    }
-
-    const companyIds = rows.map((row) => row.id);
-    const shareholderParams = new URLSearchParams({
-        select: "company_id,base_pct",
-        company_id: `in.(${companyIds.join(",")})`,
-        limit: "10000",
-    });
-
-    const shareholderRows = await safeSelectMany<ShareholderIpoBaseListRow>(
-        "shareholder_ipo_base",
-        shareholderParams,
-    );
-
-    const ipoOwnershipSumMap = buildIpoOwnershipSumMap(shareholderRows);
-
-    return rows.map((row) => {
-        const company = mapRowToCompany(row);
-        const ipoOwnershipSum = ipoOwnershipSumMap.get(row.id);
-
+    const rows = await supabaseSelectAll<CompanyWithOwnership>("companies", params);
+    return Promise.all(rows.map(async (row) => {
+        // 한 기업의 주주만으로 페이지 한도를 넘는 경우에도 일부 지분만 합산하지 않는다.
+        const holders = row.shareholder_ipo_base.length === row.holder_stats[0]?.count
+            ? row.shareholder_ipo_base
+            : await getShareholders<OwnershipRow>(row.id, "base_pct");
         return {
-            ...company,
-            keyShareholdersChangePct:
-                ipoOwnershipSum !== undefined
-                    ? Number(ipoOwnershipSum.toFixed(2))
-                    : company.keyShareholdersChangePct,
+            ...mapRowToCompany(row),
+            keyShareholdersChangePct: sumOwnership(holders),
         };
-    });
+    }));
 }
 
 export async function getCompanyDetailByStockCode(
@@ -182,17 +148,11 @@ export async function getCompanyDetailByStockCode(
         order: "date.asc",
     });
 
-    const shareholderParams = new URLSearchParams({
-        select: "id,company_id,holder_key,holder_name,holder_role,base_pct",
-        company_id: `eq.${company.id}`,
-        order: "base_pct.desc,holder_name.asc",
-    });
-
     const [priceRows, shareholderRows] = await Promise.all([
-        safeSelectMany<PriceDailyRow>("price_daily", priceParams),
-        safeSelectMany<ShareholderIpoBaseRow>(
-            "shareholder_ipo_base",
-            shareholderParams,
+        supabaseSelectAll<PriceDailyRow>("price_daily", priceParams),
+        getShareholders<ShareholderIpoBaseRow>(
+            company.id,
+            "id,company_id,holder_key,holder_name,holder_role,base_pct",
         ),
     ]);
 
@@ -215,13 +175,9 @@ export async function getCompanyDetailByStockCode(
         changePct: null,
     }));
 
-    const ipoBasePctSum = shareholderRows.reduce((sum, row) => {
-        return sum + (coerceNumber(row.base_pct) ?? 0);
-    }, 0);
-
     return {
         ...company,
-        keyShareholdersChangePct: Number(ipoBasePctSum.toFixed(2)),
+        keyShareholdersChangePct: sumOwnership(shareholderRows),
         priceHistory,
         disclosures: [],
         keyShareholders,

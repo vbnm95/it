@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from time import monotonic
 from typing import Any, Optional
 
 import requests
@@ -39,60 +40,60 @@ class KRXTradeRow:
 
 
 class KRXClient:
-    def __init__(self, verbose: bool = False) -> None:
+    def __init__(self, verbose: bool = False, *, attempts: int = REQUEST_RETRIES) -> None:
         self.verbose = verbose
+        self.attempts = max(1, attempts)
         self.session = requests.Session()
 
     def _get_rows(self, endpoint: str, *, bas_dd: date) -> list[dict[str, Any]]:
-        url = f"{KRX_API_BASE.rstrip('/')}/{endpoint}"
-        last_error: Exception | None = None
+        if not KRX_AUTH_KEY.strip():
+            raise KRXAPIError("KRX_AUTH_KEY가 비어 있습니다. .env.local을 확인하세요.")
 
-        for attempt in range(1, REQUEST_RETRIES + 1):
+        url = f"{KRX_API_BASE.rstrip('/')}/{endpoint}"
+        target = f"{endpoint} ({bas_dd.isoformat()})"
+        started = monotonic()
+
+        for attempt in range(1, self.attempts + 1):
+            log(
+                f"[KRX] {target} 요청 {attempt}/{self.attempts} (제한 시간 {REQUEST_TIMEOUT}초)",
+                verbose=self.verbose,
+            )
             try:
                 resp = self.session.get(
                     url,
                     params={"basDd": bas_dd.strftime("%Y%m%d")},
                     headers={"AUTH_KEY": KRX_AUTH_KEY},
                     timeout=REQUEST_TIMEOUT,
+                    allow_redirects=False,
                 )
                 resp.raise_for_status()
-
+                if 300 <= resp.status_code < 400:
+                    raise KRXAPIError(f"{target} HTTP {resp.status_code} 리디렉션. KRX_API_BASE를 확인하세요.")
                 payload = resp.json()
-
-                # -----------------------------
-                # 디버깅 로그
-                # -----------------------------
-                if self.verbose:
-                    print("=" * 80)
-                    print("[KRX DEBUG] endpoint:", endpoint)
-                    print("[KRX DEBUG] status_code:", resp.status_code)
-                    print("[KRX DEBUG] url:", resp.url)
-                    print("[KRX DEBUG] payload_type:", type(payload).__name__)
-                    if isinstance(payload, dict):
-                        print("[KRX DEBUG] payload_keys:", list(payload.keys()))
-                        print("[KRX DEBUG] payload_preview:", str(payload)[:1000])
-                    else:
-                        print("[KRX DEBUG] payload_preview:", str(payload)[:1000])
-
-                rows = payload.get("OutBlock_1") or []
+                rows = payload.get("OutBlock_1") if isinstance(payload, dict) else None
                 if not isinstance(rows, list):
-                    if self.verbose:
-                        print("[KRX DEBUG] OutBlock_1 is not a list:", type(rows).__name__)
-                    return []
+                    raise KRXAPIError(f"{target} 응답 형식 오류 (OutBlock_1 목록 누락)")
 
                 return [r for r in rows if isinstance(r, dict)]
+            except requests.ReadTimeout:
+                reason = f"응답 대기 시간 초과 (ReadTimeout, {REQUEST_TIMEOUT}초)"
+            except requests.ConnectTimeout:
+                reason = f"연결 시간 초과 (ConnectTimeout, {REQUEST_TIMEOUT}초)"
+            except requests.HTTPError as exc:
+                status = exc.response.status_code
+                if status in (401, 403):
+                    raise KRXAPIError(f"{target} HTTP {status}. KRX 인증키와 API 이용 승인을 확인하세요.") from exc
+                if 400 <= status < 500 and status not in (408, 429):
+                    raise KRXAPIError(f"{target} HTTP {status}") from exc
+                reason = f"HTTP {status}"
+            except requests.RequestException as exc:
+                reason = type(exc).__name__
 
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                if self.verbose:
-                    print("=" * 80)
-                    print("[KRX DEBUG][ERROR] endpoint:", endpoint)
-                    print("[KRX DEBUG][ERROR] bas_dd:", bas_dd.isoformat())
-                    print("[KRX DEBUG][ERROR]", repr(exc))
-                if attempt < REQUEST_RETRIES:
-                    sleep_retry(attempt)
+            if attempt < self.attempts:
+                log(f"[KRX] {reason}. 재시도합니다.", verbose=self.verbose)
+                sleep_retry(attempt)
 
-        raise KRXAPIError(f"KRX 요청 실패: {endpoint} / {last_error}")
+        raise KRXAPIError(f"{target} {reason} (총 {self.attempts}회 시도, {monotonic() - started:.1f}초 경과)")
 
     def fetch_base_info(self, market: str, *, bas_dd: date) -> list[KRXBaseRow]:
         endpoint = "stk_isu_base_info" if market == "KOSPI" else "ksq_isu_base_info"
